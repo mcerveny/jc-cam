@@ -22,6 +22,12 @@ SPDX-FileCopyrightText: 2023 Martin Cerveny <martin@c-home.cz>
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
 
+#include <libavutil/channel_layout.h>
+#include <libavutil/common.h>
+#include <libavutil/frame.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/opt.h>
+
 #define AGENT "agent"
 
 #if !defined(CAMAUTH) || !defined(CAMPORT)
@@ -64,54 +70,82 @@ enum NALUnitType
         int ret__ = fn;                               \
         if (ret__ < 0)                                \
         {                                             \
-            PRINTDBG("AVERROR " #fn "=>%d\n", ret__); \
+            PRINTDBG("AVERROR " #fn "=>%x\n", ret__); \
             exit(1);                                  \
         }                                             \
     } while (0)
 
-uint8_t buf_packet[512 * 1024], *buf_packet_ptr;
+#define SIGN_BIT (0x80)  /* Sign bit for a A-law byte. */
+#define QUANT_MASK (0xf) /* Quantization field mask. */
+#define NSEGS (8)        /* Number of A-law segments. */
+#define SEG_SHIFT (4)    /* Left shift for segment number. */
+#define SEG_MASK (0x70)  /* Segment field mask. */
+#define BIAS (0x84)      /* Bias for linear code. */
+
+#define STREAM_TB (90000)
+#define AUDIO_TB (8000)
+
+#define VOLUME "VOLUME"
+
+float ulaw[256];
+int volume = 100;   // 0-100%
+
+char netbuf[5 * 1024];
+
+uint8_t vpacket[512 * 1024], *vpacket_dataptr;
+float *aframe_dataptr;
+
 AVFormatContext *muxer;
 
-void write_packet(uint32_t frame_id, AVStream *video_track)
+static int ulaw2linear(uint8_t u)
+{
+    int t;
+
+    u = ~u;
+    t = ((u & QUANT_MASK) << 3) + BIAS;
+    t <<= ((unsigned)u & SEG_MASK) >> SEG_SHIFT;
+
+    return (u & SIGN_BIT) ? (BIAS - t) : (t - BIAS);
+}
+
+void write_vpacket(uint32_t ts, AVStream *video_track)
 {
     AVPacket *encoded_packet = av_packet_alloc();
 
-    if (buf_packet_ptr - buf_packet == 4)
+    if (vpacket_dataptr - vpacket == 4)
         return;
 
-    // PRINTDBG("WR %s %d %ld\n", frame_id, buf_packet_ptr - buf_packet);
-    // write(f, buf_packet, buf_packet_ptr-buf_packet);
-    AVRational encoder_time_base = (AVRational){1, 25};
-    encoded_packet->pts = encoded_packet->dts = frame_id;
+    // PRINTDBG("WR %u %ld\n", ts, vpacket_dataptr - vpacket);
+    //  write(f, vpacket, vpacket_dataptr-vpacket);
+
+    encoded_packet->pts = encoded_packet->dts = ts;
     encoded_packet->stream_index = video_track->index;
-    int64_t scaled_pts = av_rescale_q(encoded_packet->pts, encoder_time_base, video_track->time_base);
-    encoded_packet->pts = scaled_pts;
-    int64_t scaled_dts = av_rescale_q(encoded_packet->dts, encoder_time_base, video_track->time_base);
-    encoded_packet->dts = scaled_dts;
-    encoded_packet->data = buf_packet;
-    encoded_packet->size = buf_packet_ptr - buf_packet;
+    encoded_packet->data = vpacket;
+    encoded_packet->size = vpacket_dataptr - vpacket;
+
+    // PRINTDBG("PKTTSV: %lu %u\n", encoded_packet->pts, encoded_packet->size);
+
     AV_API_CALL(av_interleaved_write_frame(muxer, encoded_packet));
     av_packet_free(&encoded_packet);
 
-    buf_packet_ptr = buf_packet + 4;
+    vpacket_dataptr = vpacket + 4;
 }
 
-char buf[5 * 1024];
-int rw(int s, int buflen)
+int rw(int s, int netbuflen)
 {
-    while (write(s, buf, buflen) == -1)
+    while (write(s, netbuf, netbuflen) == -1)
     {
         if (errno == EINTR)
             continue;
         assert(0);
     }
-    while ((buflen = read(s, buf, sizeof(buf))) == -1)
+    while ((netbuflen = read(s, netbuf, sizeof(netbuf))) == -1)
     {
         if (errno == EINTR)
             continue;
         assert(0);
     }
-    return buflen;
+    return netbuflen;
 }
 
 int main(int argc, char *argv[])
@@ -119,7 +153,7 @@ int main(int argc, char *argv[])
     struct protoent *protoent;
     struct sockaddr_in sockaddr_in;
     int s;
-    int buflen;
+    int netbuflen;
     int cseq = 1;
     int session;
     char camuri[256];
@@ -134,11 +168,17 @@ int main(int argc, char *argv[])
 
     PRINTDBG("BUILDTIME %s\n", __TIMESTAMP_ISO__);
 
-    assert(argc == 5);
+    for (uint16_t x = 0; x <= 255; x++)
+    {
+        // printf("%4d -> %10d %10f\n",  x, ulaw2linear(x), ((const int16_t)ulaw2linear(x))*(1.0f/ (1<<15)));
+        ulaw[x] = ((const int16_t)ulaw2linear(x)) * (1.0f / (1 << 15));
+    }
+
     char *path = argv[1];
     char *camname = argv[2];
     int matid = atoi(argv[3]), postition = atoi(argv[4]);
 
+    // TODO: configurable "/profile0"
     snprintf(camuri, sizeof(camuri), "rtsp://%s:%d/profile0", camname, CAMPORT);
     PRINTDBG("%s\n", camuri);
 
@@ -153,25 +193,29 @@ int main(int argc, char *argv[])
     sockaddr_in.sin_port = htons(CAMPORT);
     assert(connect(s, (struct sockaddr *)&sockaddr_in, sizeof(sockaddr_in)) != -1);
 
-    buflen = snprintf(buf, sizeof(buf), "OPTIONS %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\n\r\n", camuri, cseq++, AGENT);
-    rw(s, buflen);
+    netbuflen = snprintf(netbuf, sizeof(netbuf), "OPTIONS %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\n\r\n", camuri, cseq++, AGENT);
+    rw(s, netbuflen);
 
-    buflen = snprintf(buf, sizeof(buf), "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nAccept: application/sdp\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH);
-    buflen = rw(s, buflen);
-    buf[buflen] = '\0';
-    sscanf(strstr(buf, "Session: "), "Session: %d", &session);
+    netbuflen = snprintf(netbuf, sizeof(netbuf), "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nAccept: application/sdp\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH);
+    netbuflen = rw(s, netbuflen);
+    netbuf[netbuflen] = '\0';
+    char *sptr = strstr(netbuf, "Session: ");
+    if (sptr)
+        sscanf(sptr, "Session: %d", &session);
+    else
+        session = 0;
 
-    buflen = snprintf(buf, sizeof(buf), "SETUP %s/track=v RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nSession: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH, session);
-    rw(s, buflen);
+    netbuflen = snprintf(netbuf, sizeof(netbuf), "SETUP %s/track=v RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nSession: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH, session);
+    rw(s, netbuflen);
 
-    buflen = snprintf(buf, sizeof(buf), "SETUP %s/track=a RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nSession: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH, session);
-    rw(s, buflen);
+    netbuflen = snprintf(netbuf, sizeof(netbuf), "SETUP %s/track=a RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nSession: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH, session);
+    rw(s, netbuflen);
 
-    buflen = snprintf(buf, sizeof(buf), "PLAY %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nSession: %d\r\nRange: npt=0-\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH, session);
-    rw(s, buflen);
+    netbuflen = snprintf(netbuf, sizeof(netbuf), "PLAY %s RTSP/1.0\r\nCSeq: %d\r\nUser-Agent: %s\r\nAuthorization: Basic %s\r\nSession: %d\r\nRange: npt=0-\r\n\r\n", camuri, cseq++, AGENT, CAMAUTH, session);
+    rw(s, netbuflen);
 
     int stat_sum = 0;
-    buflen = 0;
+    netbuflen = 0;
     uint32_t stat_ts = 0;
 
     char fn[128], tfn[128];
@@ -182,11 +226,39 @@ int main(int argc, char *argv[])
     muxer = avformat_alloc_context();
     muxer->oformat = av_guess_format("mpegts", NULL, NULL);
 
+    AVDictionary *opt = NULL;
+    av_dict_set(&opt, "mpegts_flags", "+initial_discontinuity", 0);
+
     AVStream *video_track = avformat_new_stream(muxer, NULL);
     video_track->codecpar->codec_id = AV_CODEC_ID_HEVC;
     video_track->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
-    video_track->time_base = (AVRational){1, 25};
+    video_track->time_base = (AVRational){1, STREAM_TB};
     video_track->avg_frame_rate = (AVRational){25, 1};
+
+    const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    c->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    c->bit_rate = 32000;
+    c->sample_rate = 8000;
+    av_channel_layout_copy(&c->ch_layout, &(AVChannelLayout)AV_CHANNEL_LAYOUT_MONO);
+    c->time_base = (AVRational){1, AUDIO_TB};
+
+    AV_API_CALL(avcodec_open2(c, codec, NULL));
+
+    AVStream *audio_track = avformat_new_stream(muxer, NULL);
+    AV_API_CALL(avcodec_parameters_from_context(audio_track->codecpar, c));
+    audio_track->time_base = (AVRational){1, STREAM_TB};
+
+    AVFrame *aframe = av_frame_alloc();
+    aframe->sample_rate = c->sample_rate;
+    aframe->format = AV_SAMPLE_FMT_FLTP;
+    aframe->nb_samples = 1024;
+    av_channel_layout_copy(&aframe->ch_layout, &c->ch_layout);
+    aframe->time_base = c->time_base;
+    AV_API_CALL(av_frame_get_buffer(aframe, 0));
+    AV_API_CALL(av_frame_make_writable(aframe));
+
+    AVPacket *apacket = av_packet_alloc();
 
     AV_API_CALL(av_dict_set(&muxer->metadata, "service_provider", "judocare.cz", 0));
     char svcname[128];
@@ -195,65 +267,69 @@ int main(int argc, char *argv[])
 
     av_dump_format(muxer, 0, NULL, 1);
 
-    uint32_t lastidr_frame_id = UINT32_MAX, actual_frame_id = UINT32_MAX;
+    uint32_t lastidr_ts = UINT32_MAX, actual_ts = UINT32_MAX;
 
-    buf_packet_ptr = buf_packet;
-    *(uint32_t *)buf_packet_ptr = htonl(1);
-    buf_packet_ptr += 4;
+    vpacket_dataptr = vpacket;
+    *(uint32_t *)vpacket_dataptr = htonl(1);
+    vpacket_dataptr += 4;
+
+    aframe_dataptr = (float *)aframe->data[0];
+    int32_t avsync_offset = 0;
+    int avsync_newidr = 0;
 
     while (1)
     {
-        int ret = read(s, buf + buflen, sizeof(buf) - buflen);
+        int ret = read(s, netbuf + netbuflen, sizeof(netbuf) - netbuflen);
         if (ret <= 0)
         {
             PRINTDBG("ERR %s %d\n", camname, ret);
             assert(ret > 0);
         }
-        buflen += ret;
-        if (buflen < 16)
+        netbuflen += ret;
+        if (netbuflen < 16)
         {
-            PRINTDBG("LOG %s buflen<16\n", camname);
+            PRINTDBG("LOG %s netbuflen<16\n", camname);
             continue;
         }
 
-        char *bufptr = buf;
+        uint8_t *netbuf_ptr = (uint8_t *)netbuf;
 
-        while (buflen >= 16)
+        while (netbuflen >= 16)
         {
-            assert(*bufptr == '$');
-            uint8_t ch = *(uint8_t *)(bufptr + 1);
-            uint16_t len = ntohs(*(uint16_t *)(bufptr + 2));
-            if (buflen <= len + 4)
+            assert(*netbuf_ptr == '$');
+            uint8_t ch = *(uint8_t *)(netbuf_ptr + 1);
+            uint16_t len = ntohs(*(uint16_t *)(netbuf_ptr + 2));
+            if (netbuflen <= len + 4)
             {
-                // PRINTDBG("--- buflen %d len %d\n", buflen, len);
+                // PRINTDBG("--- netbuflen %d len %d\n", netbuflen, len);
                 break;
             }
 
-            // int mark = (*(uint8_t *)(bufptr + 5) & 0x80) == 0x80;
-            // uint8_t type = *(uint8_t *)(bufptr + 5) & 0x7f;
-            // uint16_t seq = ntohs(*(uint16_t *)(bufptr + 6));
-            uint32_t ts = ntohl(*(uint32_t *)(bufptr + 8));
-            // uint32_t ssi = ntohl(*(uint32_t *)(bufptr+12));
-
-            uint32_t frame_id = ts / 3600;
+            // int mark = (*(uint8_t *)(netbuf_ptr + (4 + 1)) & 0x80) == 0x80;
+            // uint8_t type = *(uint8_t *)(netbuf_ptr + (4 + 1)) & 0x7f;
+            // uint16_t seq = ntohs(*(uint16_t *)(netbuf_ptr + (4 + 2)));
+            // uint32_t ssi = ntohl(*(uint32_t *)(netbuf_ptr+(4+8)));
+            uint32_t ts = ntohl(*(uint32_t *)(netbuf_ptr + (4 + 4)));
 
             if (ch == 0)
             {
 
-                if (ts >= stat_ts + (90000 * 20))
+                if (ts >= stat_ts + (STREAM_TB * 20))
                 {
-                    // PRINTDBG("=================================================== %d\n", stat_sum/((ts-stat_ts)/90000));
+                    // PRINTDBG("=================================================== %d\n", stat_sum/((ts-stat_ts)/STREAM_TB));
                     stat_sum = 0;
                     stat_ts = ts;
                 }
 
-                // PRINTDBG("%d %3d:%d %10d %10d %4d %d\n",ch,type,mark,seq,ts,len-12,frame_id);
-                uint8_t nal_unit_type = ((*(bufptr + 16) & 0x7e) >> 1);
+                // PRINTDBG("%d %3d:%d %10d %10d %4d %d ts: %d\n",ch,type,mark,seq,ts,len-12,ts,ts-prev_ts);
+                // prev_ts = ts;
+                // PRINTDBG("V: ts: %10u len: %d\n", ts, len - 12);
+
+                uint8_t nal_unit_type = ((*(netbuf_ptr + 16) & 0x7e) >> 1);
 
                 if (nal_unit_type < 48)
                 {
                     // Single NAL Unit Packets
-                    // PRINTDBG("nal %d\n", nal_unit_type);
                     // PRINTDBG("NALS %d\n",nal_unit_type);
 
                     if (nal_unit_type == NAL_VPS)
@@ -262,93 +338,168 @@ int main(int argc, char *argv[])
                         struct timeval tv;
                         gettimeofday(&tv, NULL);
                         rts = 1000ull * tv.tv_sec + tv.tv_usec / 1000;
-                        PRINTDBG("CHUNK %s %lx\n", camname, rts);
+                        PRINTDBG("CHUNK %s %lx %d\n", camname, rts, volume);
 
-                        if (actual_frame_id != UINT32_MAX && actual_frame_id + 1 != frame_id)
-                            PRINTDBG("ERR %s %lx %u %u\n", camname, rts, actual_frame_id, frame_id);
-                        write_packet(actual_frame_id, video_track);
-                        actual_frame_id = frame_id;
+                        // if (actual_ts != UINT32_MAX && actual_ts + 1 != ts)
+                        //     PRINTDBG("ERR %s %lx %u %u\n", camname, rts, actual_ts, ts);
+                        assert(actual_ts != ts);
+                        write_vpacket(actual_ts, video_track);
+                        actual_ts = ts;
 
-                        if (lastidr_frame_id < UINT32_MAX)
+                        if (lastidr_ts < UINT32_MAX)
                         {
+
                             AV_API_CALL(av_write_trailer(muxer));
                             AV_API_CALL(avio_close(muxer->pb));
                             rename(tfn, fn);
-
-                            // if (frame_id < lastidr_frame_id)
-                            //   video_track-> ->cur_dts = AV_NOPTS_VALUE;
-                            //  hls_seq
                         }
-                        lastidr_frame_id = frame_id;
+                        lastidr_ts = ts;
+                        avsync_newidr = 1;
+
+                        snprintf(fn, sizeof(fn) - 1, "%s/%s/%s", path, camname, VOLUME);
+                        FILE *volumefn = fopen(fn, "r");
+                        if (volumefn) {
+                            if (fscanf(volumefn, "%i", &volume)!=1) volume = 100;
+                            fclose(volumefn);
+                        } else volume = 100;
 
                         snprintf(fn, sizeof(fn) - 1, "%s/%s/%lx.ts", path, camname, rts);
                         strcpy(tfn, fn);
                         strcat(tfn, "_");
 
                         AV_API_CALL(avio_open(&muxer->pb, tfn, AVIO_FLAG_WRITE));
-                        AV_API_CALL(avformat_write_header(muxer, NULL));
+                        AV_API_CALL(avformat_write_header(muxer, &opt));
                     }
 
-                    if (actual_frame_id != frame_id)
+                    if (actual_ts != ts)
                     {
-                        if (actual_frame_id + 1 != frame_id)
-                            PRINTDBG("ERR %s %lx %u %u\n", camname, rts, actual_frame_id, frame_id);
-                        write_packet(actual_frame_id, video_track);
+                        //     if (actual_ts + 1 != ts)
+                        //         PRINTDBG("ERR %s %lx %u %u\n", camname, rts, actual_ts, ts);
+                        write_vpacket(actual_ts, video_track);
                     }
 
-                    assert(buf_packet_ptr - buf_packet + len - 12 + 4 < sizeof(buf_packet));
-                    bcopy(bufptr + 16, buf_packet_ptr, len - 12);
-                    buf_packet_ptr += len - 12;
+                    assert(vpacket_dataptr - vpacket + len - 12 + 4 < sizeof(vpacket));
+                    bcopy(netbuf_ptr + 16, vpacket_dataptr, len - 12);
+                    vpacket_dataptr += len - 12;
                     stat_sum += len - 12 + 2;
 
-                    if (actual_frame_id == frame_id)
+                    if (actual_ts == ts || 1)
                     {
+                        // TODO: check why
                         // PRINTDBG("continue\n");
-                        *(uint32_t *)buf_packet_ptr = htonl(1);
-                        buf_packet_ptr += 4;
+                        *(uint32_t *)vpacket_dataptr = htonl(1);
+                        vpacket_dataptr += 4;
                     }
-                    actual_frame_id = frame_id;
+                    actual_ts = ts;
                 }
                 else if (nal_unit_type == 49)
                 {
                     // Fragmentation Units
 
-                    if (*(bufptr + 18) & 0x80)
+                    if (*(netbuf_ptr + 18) & 0x80)
                     {
 
-                        if (actual_frame_id != frame_id)
+                        if (actual_ts != ts)
                         {
-                            if (actual_frame_id + 1 != frame_id)
-                                PRINTDBG("ERR %s %lx %u %u\n", camname, rts, actual_frame_id, frame_id);
-                            write_packet(actual_frame_id, video_track);
-                            actual_frame_id = frame_id;
+                            // if (actual_ts + 1 != ts)
+                            //     PRINTDBG("ERR %s %lx %u %u\n", camname, rts, actual_ts, ts);
+                            write_vpacket(actual_ts, video_track);
+                            actual_ts = ts;
                         }
 
                         // new_nal
-                        *(uint16_t *)buf_packet_ptr = htons(((*(bufptr + 16) & 0x1) << 8) | ((*(bufptr + 18) & 0x3f) << 9) | (*(bufptr + 17)));
-                        buf_packet_ptr += 2;
+                        *(uint16_t *)vpacket_dataptr = htons(((*(netbuf_ptr + 16) & 0x1) << 8) | ((*(netbuf_ptr + 18) & 0x3f) << 9) | (*(netbuf_ptr + 17)));
+                        vpacket_dataptr += 2;
 
-                        // uint8_t nal_unit_type = ((*(buf_packet_ptr - 2) & 0x7e) >> 1);
+                        // uint8_t nal_unit_type = ((*(vpacket_dataptr - 2) & 0x7e) >> 1);
                         // PRINTDBG("NALC %d\n",nal_unit_type);
                         stat_sum += 2 + 4;
                     }
 
-                    assert(actual_frame_id == frame_id);
-                    assert(buf_packet_ptr - buf_packet + len - 12 - 3 < sizeof(buf_packet));
-                    bcopy(bufptr + 16 + 3, buf_packet_ptr, len - 12 - 3);
-                    buf_packet_ptr += len - 12 - 3;
-                    // PRINTDBG("ADD: %d off %ld\n", len-12-3, buf_packet_ptr-buf_packet);
+                    assert(actual_ts == ts);
+                    assert(vpacket_dataptr - vpacket + len - 12 - 3 < sizeof(vpacket));
+                    bcopy(netbuf_ptr + 16 + 3, vpacket_dataptr, len - 12 - 3);
+                    vpacket_dataptr += len - 12 - 3;
+                    // PRINTDBG("ADD: %d off %ld\n", len-12-3, vpacket_dataptr-vpacket);
                     stat_sum += len - 12 - 3;
                 }
                 else
                     assert(0);
             }
+            else if (ch == 2)
+            {
+                // PRINTDBG("A: %d %3d:%d seq: %10d ts: %10u len: %d\n", ch, type, mark, seq, ts, len - 12);
 
-            bufptr += len + 4;
-            buflen -= len + 4;
+                if (avsync_newidr)
+                {
+                    avsync_offset = lastidr_ts - (uint32_t)(av_rescale_q(ts, c->time_base, audio_track->time_base));
+                    avsync_newidr = 0;
+                }
+                // PRINTDBG("A: ts: %10u len: %d\n", ts, len - 12);
+
+                int asample_len = len - 12;
+                uint8_t *copy_ptr = netbuf_ptr + (4 + 12);
+
+                while (asample_len > 0)
+                {
+                    int copy_len = aframe->nb_samples - (aframe_dataptr - (float *)aframe->data[0]);
+                    if (copy_len > asample_len)
+                        copy_len = asample_len;
+
+                    for (int i = 0; i < copy_len; i++)
+                        *aframe_dataptr++ = ulaw[(*copy_ptr++)];
+                    asample_len -= copy_len;
+                    aframe->pts = ts + copy_len; // end of sample 1/8000 in bytes
+
+                    if (aframe_dataptr - (float *)aframe->data[0] == aframe->nb_samples)
+                    {
+                        // PRINTDBG("FRMTSA: %lu\n", aframe->pts);
+                        if (volume < 100)
+                            for (int i=0; i<aframe->nb_samples; i++)
+                                ((float *)aframe->data[0])[i] *= (float)volume/100.0;
+
+                        AV_API_CALL(avcodec_send_frame(c, aframe));
+
+                        int aflush = 1;
+                        while (aflush)
+                        {
+                            switch (avcodec_receive_packet(c, apacket))
+                            {
+                            case 0:
+                                apacket->time_base = audio_track->time_base;
+                                apacket->pts = (uint32_t)(av_rescale_q(apacket->pts, c->time_base, audio_track->time_base) + avsync_offset);
+                                apacket->dts = (uint32_t)(av_rescale_q(apacket->dts, c->time_base, audio_track->time_base) + avsync_offset);
+                                apacket->stream_index = audio_track->index;
+                                // PRINTDBG("PKTTSA: %lu %u\n", apacket->pts, apacket->size);
+
+                                AV_API_CALL(av_interleaved_write_frame(muxer, apacket));
+
+                                av_packet_unref(apacket);
+                                break;
+
+                            case AVERROR(EAGAIN):
+                            case AVERROR_EOF:
+                                aflush = 0;
+                                break;
+                            default:
+                                PRINTDBG("ERR encoding audio frame\n");
+                                aflush = 0;
+                            }
+                        }
+
+                        aframe_dataptr = (float *)aframe->data[0];
+                    }
+                }
+            }
+
+            netbuf_ptr += len + 4;
+            netbuflen -= len + 4;
         }
-        memmove(buf, bufptr, buflen);
+        memmove(netbuf, netbuf_ptr, netbuflen);
     }
+
+    av_packet_free(&apacket);
+    av_frame_free(&aframe);
 
     return 0;
 }
